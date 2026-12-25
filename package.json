@@ -1,0 +1,28 @@
+{
+  "name": "memory-cosplay",
+  "version": "0.1.0",
+  "description": "Zero-dependency Node.js 24 MCP server and CLI implementing a 4-layer progressive recall memory system with cross-session Kelivo work continuity.",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/cengchangwei87-cmd/memory-cosplay.git"
+  },
+  "keywords": [
+    "memory",
+    "mcp",
+    "kelivo",
+    "sqlite",
+    "fts5",
+    "progressive-disclosure",
+    "agent-memory"
+  ],
+  "scripts": {
+    "cli": "node src/cli.mjs",
+    "mcp": "node src/mcp_server.mjs",
+    "test": "node tests/run_tests.mjs"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  }
+}

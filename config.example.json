@@ -1,0 +1,39 @@
+{
+  "dataDir": "./data",
+  "sources": {
+    "enableDsh": false,
+    "enableKelivo": true,
+    "dshSessionDirs": [
+      "~/.deepseek/sessions",
+      "~/.dsh/sessions"
+    ],
+    "dshArchivePath": "~/.deepseek/companion-memory/archive.jsonl",
+    "kelivoDbPath": "C:/Users/<username>/AppData/Roaming/com.psyche/kelivo/kelivo.db"
+  },
+  "bailian": {
+    "baseUrl": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    "apiKeyEnv": "DASHSCOPE_API_KEY",
+    "consolidationModel": "qwen-flash",
+    "embeddingModel": "text-embedding-v4",
+    "embeddingDimensions": 1024,
+    "embeddingBatchSize": 10,
+    "enableThinking": false,
+    "timeoutMs": 60000
+  },
+  "consolidation": {
+    "minNewMessages": 12,
+    "idleMinutes": 30,
+    "windowMaxChars": 20000,
+    "maxSingleMsgChars": 4000,
+    "concurrency": 3,
+    "defaultIncludeTools": false
+  },
+  "retrieval": {
+    "defaultLimit": 8,
+    "maxLimit": 20,
+    "ftsPerRoute": 24,
+    "vecPerRoute": 24,
+    "rrfK": 60,
+    "recencyHalfLifeDays": 45
+  }
+}
