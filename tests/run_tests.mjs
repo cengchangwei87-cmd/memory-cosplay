@@ -635,6 +635,113 @@ async function main() {
       { chapter_id: 'C2', conversation_id: 'conv-same', category: 'companion', persona: 'p', start_at: '2026-12-10T10:00:00Z', start_seq: 1000, title: '海边散步续', brief: '海边散步', keywords: '海边', superseded_by: 'C1', embedding: null },
     ), false, 'Cyclic supersede_by must be rejected');
 
+    // 10H. Audit-3 regressions: Kelivo delete cleanup, Dreaming content-filter binary split, transitive cycle guard, coverage-gap pending_messages, L3/L4 persona isolation
+    // (1) Kelivo deleting all imported messages cleans up raw_messages & invalidates dependent chapters
+    const delDir = path.join(tmp, 'kelivo-del-clean');
+    const delKpath = path.join(tmp, 'kelivo-del.db');
+    fs.copyFileSync(kpath, delKpath);
+    const delCfg = loadConfig({ configPath: null, dataDir: delDir, sources: { enableDsh: false, enableKelivo: true, kelivoDbPath: delKpath } });
+    const delDb = openDatabase(delCfg.dbPath);
+    try {
+      importKelivoDb(delDb, delCfg);
+      const maxSeqDel = delDb.prepare("SELECT MAX(seq) AS s FROM raw_messages WHERE conversation_id = 'kelivo:kconv-1'").get().s;
+      delDb.prepare("INSERT INTO chapters(chapter_id, conversation_id, source, category, persona, start_seq, end_seq, start_msg_id, end_msg_id, start_at, end_at, title, brief, keywords, detail, open_threads, status, created_at, updated_at) VALUES('C0200', 'kelivo:kconv-1', 'kelivo', 'companion', '伴聊助手', 0, ?, 'kelivo:km-1', 'kelivo:km-2-v1', '2026-12-10T00:00:00Z', '2026-12-10T00:01:00Z', '将被删除的章节', '概要', '词', '细节', '未完事项', 'active', '2026-12-10T00:01:00Z', '2026-12-10T00:01:00Z')").run(maxSeqDel);
+      delDb.prepare("INSERT INTO sync_watermarks(target_key, cursor_value, open_chapter_id, updated_at) VALUES('consolidate:kelivo:kconv-1', ?, 'C0200', '2026-12-10T00:01:00Z')").run(String(maxSeqDel));
+      const dkdb = new DatabaseSync(delKpath);
+      dkdb.prepare("DELETE FROM message_part_rows WHERE conversation_id = 'kconv-1'").run();
+      dkdb.prepare("DELETE FROM message_rows WHERE conversation_id = 'kconv-1'").run();
+      dkdb.prepare("UPDATE conversation_rows SET updated_at = updated_at + 3000000 WHERE id = 'kconv-1'").run();
+      dkdb.close();
+      importKelivoDb(delDb, delCfg);
+      assert.equal(delDb.prepare("SELECT COUNT(*) AS c FROM raw_messages WHERE conversation_id = 'kelivo:kconv-1'").get().c, 0, 'Deleting all Kelivo messages must clear raw_messages');
+      const delCh = delDb.prepare("SELECT status, open_threads FROM chapters WHERE chapter_id = 'C0200'").get();
+      assert.equal(delCh.status, 'superseded', 'Dependent chapter must be marked superseded when source messages are deleted');
+      assert.equal(delCh.open_threads, '');
+      assert.equal(Number(delDb.prepare("SELECT cursor_value FROM sync_watermarks WHERE target_key = 'consolidate:kelivo:kconv-1'").get().cursor_value), -1);
+    } finally {
+      delDb.close();
+    }
+
+    // (2) Dreaming content-filter binary split isolates only the offending chapter + (3) transitive cycle prevention
+    const splitDir = path.join(tmp, 'dream-split');
+    const splitCfg = loadConfig({ configPath: null, dataDir: splitDir, sources: { enableDsh: false, enableKelivo: false } });
+    const splitDb = openDatabase(splitCfg.dbPath);
+    const splitSrv = http.createServer(async (req, res) => {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const content = body.messages?.[1]?.content || '';
+      if (content.includes('BAD_FILTER_TRIGGER')) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'data_inspection_failed: inappropriate content' } }));
+        return;
+      }
+      const ids = [...content.matchAll(/\[(C\d+)\s*\|/g)].map((m) => m[1]);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        choices: [{
+          message: {
+            content: JSON.stringify({
+              new_candidates: ids.includes('C0001') ? [{ category: 'preference', scope: 'companion', summary: '健康章节1正常提炼的偏好', evidence_chapter_ids: ['C0001'] }] : [],
+              reinforce: [], revise: [], mark_outdated: [],
+              supersede_chapters: ids.includes('C0003') ? [{ older_chapter_id: 'C0003', newer_chapter_id: 'C0001' }] : [],
+            }),
+          },
+        }],
+      }));
+    });
+    await new Promise((r) => splitSrv.listen(0, '127.0.0.1', r));
+    try {
+      const spCfg = { ...splitCfg, bailian: { ...splitCfg.bailian, baseUrl: `http://127.0.0.1:${splitSrv.address().port}/v1` } };
+      const insSp = splitDb.prepare("INSERT INTO chapters(chapter_id, conversation_id, source, category, persona, start_seq, end_seq, start_msg_id, end_msg_id, start_at, end_at, title, brief, keywords, detail, superseded_by, status, created_at, updated_at) VALUES(?, ?, 'kelivo', 'companion', '伴聊助手', ?, ?, 'm0', 'm1', ?, ?, ?, 'b', '海边 约定', ?, ?, 'active', ?, ?)");
+      // Chain C0001 -> C0002 -> C0003 already exists; attempting C0003 -> C0001 must be rejected as cyclic
+      insSp.run('C0001', 'kelivo:sp1', 0, 1, '2026-12-10T10:00:00Z', '2026-12-10T10:00:01Z', '海边约定1', '正常内容一', 'C0002', '2026-12-10T10:00:01Z', '2026-12-10T10:00:01Z');
+      insSp.run('C0002', 'kelivo:sp2', 0, 1, '2026-12-11T10:00:00Z', '2026-12-11T10:00:01Z', '海边约定2', 'BAD_FILTER_TRIGGER', 'C0003', '2026-12-11T10:00:01Z', '2026-12-11T10:00:01Z');
+      insSp.run('C0003', 'kelivo:sp3', 0, 1, '2026-12-12T10:00:00Z', '2026-12-12T10:00:01Z', '海边约定3', '正常内容三', null, '2026-12-12T10:00:01Z', '2026-12-12T10:00:01Z');
+      const spRes = await runDreamPass(splitDb, spCfg);
+      assert.equal(spRes.status, 'dreamed');
+      assert.deepEqual(spRes.skipped_chapters, ['C0002'], 'Binary split must isolate ONLY the filtered chapter C0002');
+      assert.equal(spRes.created, 1, 'Healthy chapters in the same batch must still produce candidate memories');
+      assert.equal(splitDb.prepare("SELECT superseded_by FROM chapters WHERE chapter_id = 'C0003'").get().superseded_by, null, 'Transitive cycle A->B->C->A must be rejected');
+    } finally {
+      splitDb.close();
+      splitSrv.closeAllConnections?.();
+      splitSrv.close();
+    }
+
+    // (4) buildWorkContinuity coverage-gap detection
+    const gapDir = path.join(tmp, 'gap-check');
+    const gapCfg = loadConfig({ configPath: null, dataDir: gapDir, sources: { enableDsh: false, enableKelivo: false } });
+    const gapDb = openDatabase(gapCfg.dbPath);
+    try {
+      gapDb.prepare("INSERT INTO conversations(conversation_id, source, category, persona, title, started_at, ended_at) VALUES('kelivo:gap1', 'kelivo', 'engineering', '工作助手', '空洞测试', '2026-12-20T10:00:00Z', '2026-12-20T12:00:00Z')").run();
+      const insMsg = gapDb.prepare("INSERT INTO raw_messages(message_id, conversation_id, turn_index, step_index, seq, role, speaker, content, timestamp) VALUES(?, 'kelivo:gap1', ?, 0, ?, 'user', 'user', ?, '2026-12-20T10:00:00Z')");
+      insMsg.run('g0', 0, 0, '覆盖区间1');
+      insMsg.run('g2', 2, 2000, '中间漏掉的空洞消息');
+      insMsg.run('g3', 3, 3000, '覆盖区间2');
+      const insGapCh = gapDb.prepare("INSERT INTO chapters(chapter_id, conversation_id, source, category, persona, start_seq, end_seq, start_msg_id, end_msg_id, start_at, end_at, title, brief, keywords, detail, status, created_at, updated_at) VALUES(?, 'kelivo:gap1', 'kelivo', 'engineering', '工作助手', ?, ?, 'm0', 'm1', ?, ?, '章', 'b', 'k', 'd', 'active', ?, ?)");
+      insGapCh.run('C0001', 0, 1000, '2026-12-20T10:00:00Z', '2026-12-20T10:05:00Z', '2026-12-20T10:05:00Z', '2026-12-20T10:05:00Z');
+      insGapCh.run('C0002', 3000, 4000, '2026-12-20T11:00:00Z', '2026-12-20T12:00:00Z', '2026-12-20T12:00:00Z', '2026-12-20T12:00:00Z');
+      const gapKnown = memoryKnown(gapDb, { persona: '工作助手' });
+      assert.equal(gapKnown.recent_sessions[0].pending_messages, 1, 'Coverage-gap message at seq=2000 must be counted as pending_messages');
+    } finally {
+      gapDb.close();
+    }
+
+    // (5) L3 recallDetail & L4 recallRaw optional persona isolation
+    const detIso = recallDetail(db, { chapter_ids: ['C9020', 'C9021'], persona: '伴聊助手', timeline_window: 0 });
+    assert.deepEqual(detIso.chapters.map((c) => c.chapter_id), ['C9020'], 'recallDetail with persona must exclude other persona chapters');
+    assert.ok(detIso.missing.includes('C9021'));
+    db.prepare("INSERT INTO conversations(conversation_id, source, category, persona, title, started_at, ended_at) VALUES('kelivo:iso-a', 'kelivo', 'companion', '伴聊助手', 'A', '2026-12-22T10:00:00Z', '2026-12-22T10:00:01Z')").run();
+    db.prepare("INSERT INTO conversations(conversation_id, source, category, persona, title, started_at, ended_at) VALUES('kelivo:iso-b', 'kelivo', 'engineering', '工作助手', 'B', '2026-12-22T10:00:00Z', '2026-12-22T10:00:01Z')").run();
+    db.prepare("INSERT INTO raw_messages(message_id, conversation_id, turn_index, step_index, seq, role, speaker, content, timestamp) VALUES('iso-a-0', 'kelivo:iso-a', 0, 0, 0, 'user', 'user', '跨角色隔离测试口令ALPHA', '2026-12-22T10:00:00Z')").run();
+    db.prepare("INSERT INTO raw_messages(message_id, conversation_id, turn_index, step_index, seq, role, speaker, content, timestamp) VALUES('iso-b-0', 'kelivo:iso-b', 0, 0, 0, 'user', 'user', '跨角色隔离测试口令ALPHA', '2026-12-22T10:00:00Z')").run();
+    const rawIsoSearch = recallRaw(db, cfg, { query: '跨角色隔离测试口令ALPHA', persona: '伴聊助手' });
+    assert.equal(rawIsoSearch.count, 1);
+    assert.equal(rawIsoSearch.matches[0].conversation_id, 'kelivo:iso-a');
+    const rawIsoRange = recallRaw(db, cfg, { conversation_id: 'kelivo:iso-b', persona: '伴聊助手' });
+    assert.equal(rawIsoRange.count, 0);
+
     // 11. Performance micro-benchmark: 2,000 Float32 BLOB vector dot-product scoring
     const qVec = toUnitFloat32(Array.from({ length: 1024 }, (_, i) => Math.sin(i)));
     const vecs = Array.from({ length: 2000 }, () => toUnitFloat32(Array.from({ length: 1024 }, (_, i) => Math.cos(i))));

@@ -571,27 +571,51 @@ export async function runDreamPass(db, cfg, opts = {}) {
     : (useZhDream ? '\n\n早期已归档章节目录（供识别知识更新并写入 supersede_chapters）:\n' : '\n\nEarlier chapters already reviewed (for linking updates in supersede_chapters):\n')
       + priorChapters.map((p) => `(${p.chapter_id} @ ${p.start_at.slice(0, 10)}) ${p.title}: ${p.brief}`).join('\n');
 
-  const chapText = newChapters.map((c) => (useZhDream
+  const formatDreamBatch = (batch) => batch.map((c) => (useZhDream
     ? `[${c.chapter_id} | conv=${c.conversation_id} | ${c.category} | ${c.start_at.slice(0, 10)}]\n标题: ${c.title}\n概要: ${c.brief}\n细节: ${c.detail.slice(0, 900)}`
     : `[${c.chapter_id} | conv=${c.conversation_id} | ${c.category} | ${c.start_at.slice(0, 10)}]\nTitle: ${c.title}\nBrief: ${c.brief}\nDetail: ${c.detail.slice(0, 900)}`
   )).join('\n---\n');
 
-  let res;
-  try {
-    res = await chatCompletionJson(cfg, [
-      { role: 'system', content: useZhDream ? DREAM_PROMPT_ZH : DREAM_PROMPT_EN },
-      { role: 'user', content: useZhDream ? `当前已有长期认识:\n${memText}${priorText}\n\n待综合的新历史章节:\n${chapText}` : `Existing long-term memories:\n${memText}${priorText}\n\nNew historical chapters to review:\n${chapText}` },
-    ]);
-  } catch (err) {
-    if (err?.status === 400 && /data_inspection_failed|inappropriate/i.test(err.message)) {
-      setWatermark(db, wmKey, String(maxReviewedRowid));
-      return { status: 'skipped_content_filter', chapters_reviewed: newChapters.length, created: 0, reinforced: 0, promoted: 0, revised: 0, outdated: 0, chapters_superseded: 0 };
-    }
-    throw err;
-  }
+  const emptyDreamPayload = () => ({ new_candidates: [], reinforce: [], revise: [], mark_outdated: [], supersede_chapters: [] });
+  const mergeDreamPayload = (a, b) => ({
+    new_candidates: [...(Array.isArray(a.new_candidates) ? a.new_candidates : []), ...(Array.isArray(b.new_candidates) ? b.new_candidates : [])],
+    reinforce: [...(Array.isArray(a.reinforce) ? a.reinforce : []), ...(Array.isArray(b.reinforce) ? b.reinforce : [])],
+    revise: [...(Array.isArray(a.revise) ? a.revise : []), ...(Array.isArray(b.revise) ? b.revise : [])],
+    mark_outdated: [...(Array.isArray(a.mark_outdated) ? a.mark_outdated : []), ...(Array.isArray(b.mark_outdated) ? b.mark_outdated : [])],
+    supersede_chapters: [...(Array.isArray(a.supersede_chapters) ? a.supersede_chapters : []), ...(Array.isArray(b.supersede_chapters) ? b.supersede_chapters : [])],
+  });
 
+  const skippedContentFilter = [];
+  const callDreamBatch = async (batch) => {
+    const chapText = formatDreamBatch(batch);
+    try {
+      return await chatCompletionJson(cfg, [
+        { role: 'system', content: useZhDream ? DREAM_PROMPT_ZH : DREAM_PROMPT_EN },
+        { role: 'user', content: useZhDream ? `当前已有长期认识:\n${memText}${priorText}\n\n待综合的新历史章节:\n${chapText}` : `Existing long-term memories:\n${memText}${priorText}\n\nNew historical chapters to review:\n${chapText}` },
+      ]);
+    } catch (err) {
+      if (err?.status === 400 && /data_inspection_failed|inappropriate/i.test(err.message)) {
+        if (batch.length === 1) {
+          skippedContentFilter.push(batch[0].chapter_id);
+          return emptyDreamPayload();
+        }
+        const mid = Math.ceil(batch.length / 2);
+        const left = await callDreamBatch(batch.slice(0, mid));
+        const right = await callDreamBatch(batch.slice(mid));
+        return mergeDreamPayload(left, right);
+      }
+      throw err;
+    }
+  };
+
+  const res = await callDreamBatch(newChapters);
   const chapById = new Map(newChapters.map((c) => [c.chapter_id, c]));
-  const stats = { status: 'dreamed', chapters_reviewed: newChapters.length, created: 0, reinforced: 0, promoted: 0, revised: 0, outdated: 0, chapters_superseded: 0 };
+  const stats = {
+    status: skippedContentFilter.length === newChapters.length ? 'skipped_content_filter' : 'dreamed',
+    chapters_reviewed: newChapters.length,
+    ...(skippedContentFilter.length > 0 ? { skipped_chapters: skippedContentFilter } : {}),
+    created: 0, reinforced: 0, promoted: 0, revised: 0, outdated: 0, chapters_superseded: 0,
+  };
 
   inTx(db, () => {
     for (const item of Array.isArray(res.new_candidates) ? res.new_candidates : []) {
@@ -647,6 +671,15 @@ export async function runDreamPass(db, cfg, opts = {}) {
     }
 
     const getChapMeta = db.prepare("SELECT chapter_id, conversation_id, category, persona, start_at, start_seq, superseded_by, title, brief, keywords, embedding FROM chapters WHERE chapter_id = ? AND status = 'active'");
+    const getNextSup = db.prepare('SELECT superseded_by FROM chapters WHERE chapter_id = ?');
+    const wouldCreateCycle = (oldId, newId) => {
+      let cur = newId;
+      for (let hop = 0; hop < 32 && cur; hop++) {
+        if (cur === oldId) return true;
+        cur = getNextSup.get(cur)?.superseded_by || null;
+      }
+      return false;
+    };
     const linkSup = db.prepare('UPDATE chapters SET superseded_by = ?, updated_at = ? WHERE chapter_id = ?');
     const supNow = new Date().toISOString();
     for (const item of Array.isArray(res.supersede_chapters) ? res.supersede_chapters : []) {
@@ -655,8 +688,8 @@ export async function runDreamPass(db, cfg, opts = {}) {
       if (!oldId || !newId || oldId === newId) continue;
       const oldCh = getChapMeta.get(oldId);
       const newCh = getChapMeta.get(newId);
-      // Enforce both chronological order and category/semantic/lexical topic continuity
-      if (canSupersedeChapter(oldCh, newCh)) {
+      // Enforce chronological order, topic continuity, and transitive cycle prevention
+      if (canSupersedeChapter(oldCh, newCh) && !wouldCreateCycle(oldId, newId)) {
         linkSup.run(newId, supNow, oldId);
         stats.chapters_superseded += 1;
       }

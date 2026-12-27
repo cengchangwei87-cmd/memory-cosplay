@@ -197,9 +197,33 @@ function buildWorkContinuity(db, persona = null) {
   }));
 
   const latestChapStmt = db.prepare("SELECT chapter_id, title, brief, open_threads, end_seq FROM chapters WHERE conversation_id = ? AND status = 'active' ORDER BY end_seq DESC, rowid DESC LIMIT 1");
-  const pendingCountStmt = db.prepare("SELECT COUNT(*) AS c FROM raw_messages WHERE conversation_id = ? AND role IN ('user', 'assistant') AND seq > ?");
+  const pendingCountStmt = db.prepare(`
+    SELECT COUNT(*) AS c
+    FROM raw_messages r
+    WHERE r.conversation_id = ?
+      AND r.role IN ('user', 'assistant')
+      AND NOT EXISTS (
+        SELECT 1 FROM chapters ch
+        WHERE ch.conversation_id = r.conversation_id
+          AND ch.status = 'active'
+          AND r.seq BETWEEN ch.start_seq AND ch.end_seq
+      )
+  `);
   const lastRoleStmt = db.prepare('SELECT content FROM raw_messages WHERE conversation_id = ? AND role = ? ORDER BY seq DESC LIMIT 1');
-  const recentToolsStmt = db.prepare('SELECT DISTINCT tool_name FROM raw_messages WHERE conversation_id = ? AND tool_name IS NOT NULL AND seq > ? ORDER BY seq DESC LIMIT 6');
+  const recentToolsStmt = db.prepare(`
+    SELECT DISTINCT r.tool_name
+    FROM raw_messages r
+    WHERE r.conversation_id = ?
+      AND r.tool_name IS NOT NULL
+      AND NOT EXISTS (
+        SELECT 1 FROM chapters ch
+        WHERE ch.conversation_id = r.conversation_id
+          AND ch.status = 'active'
+          AND r.seq BETWEEN ch.start_seq AND ch.end_seq
+      )
+    ORDER BY r.seq DESC
+    LIMIT 6
+  `);
 
   const recentConvs = db.prepare(`
     SELECT conversation_id, source, category, persona, title, ended_at
@@ -212,8 +236,7 @@ function buildWorkContinuity(db, persona = null) {
   const recentSessions = [];
   for (const c of recentConvs) {
     const lc = latestChapStmt.get(c.conversation_id);
-    const coveredSeq = lc ? Number(lc.end_seq) : -1;
-    const pendingMsgs = pendingCountStmt.get(c.conversation_id, coveredSeq)?.c || 0;
+    const pendingMsgs = pendingCountStmt.get(c.conversation_id)?.c || 0;
     const item = {
       conversation_id: c.conversation_id,
       category: c.category,
@@ -234,7 +257,7 @@ function buildWorkContinuity(db, persona = null) {
     if (!lc || pendingMsgs > 0) {
       const lu = lastRoleStmt.get(c.conversation_id, 'user')?.content;
       const la = lastRoleStmt.get(c.conversation_id, 'assistant')?.content;
-      const tools = recentToolsStmt.all(c.conversation_id, coveredSeq).map((t) => t.tool_name).filter(Boolean);
+      const tools = recentToolsStmt.all(c.conversation_id).map((t) => t.tool_name).filter(Boolean);
       if (lu) item.last_user = lu.replace(/\s+/g, ' ').slice(0, 140);
       if (la) item.last_assistant = la.replace(/\s+/g, ' ').slice(0, 140);
       if (tools.length > 0) item.recent_tools = tools;
@@ -532,6 +555,7 @@ export function recallDetail(db, args = {}) {
   const uniq = [...new Set(wanted)];
   if (uniq.length === 0) throw new Error('recall_detail requires chapter_id or chapter_ids');
 
+  const persona = args.persona ? String(args.persona).trim() : null;
   const tw = Math.max(0, Math.min(5, Number(args.timeline_window ?? 2)));
   const getOne = db.prepare('SELECT rowid, * FROM chapters WHERE chapter_id = ?');
   const getBefore = db.prepare("SELECT chapter_id, title, start_at, end_at FROM chapters WHERE conversation_id = ? AND status = 'active' AND (start_seq < ? OR (start_seq = ? AND rowid < ?)) ORDER BY start_seq DESC, rowid DESC LIMIT ?");
@@ -541,7 +565,7 @@ export function recallDetail(db, args = {}) {
   const foundRows = [], missing = [];
   for (const cid of uniq) {
     const r = getOne.get(cid);
-    if (!r) missing.push(cid);
+    if (!r || (persona && r.persona && r.persona !== persona)) missing.push(cid);
     else foundRows.push(r);
   }
   // Sort requested chapters chronologically so Chain-of-Note reading follows time (oldest -> newest)
@@ -567,6 +591,7 @@ export function recallDetail(db, args = {}) {
 
 export function recallRaw(db, cfg, args = {}) {
   const convId = args.conversation_id ? String(args.conversation_id).trim() : null;
+  const persona = args.persona ? String(args.persona).trim() : null;
   const query = args.query ? String(args.query).trim() : null;
   const includeTools = args.include_tools !== false;
   const limit = Math.max(1, Math.min(80, Number(args.limit) || 40));
@@ -579,6 +604,12 @@ export function recallRaw(db, cfg, args = {}) {
   });
 
   if (convId && !query) {
+    if (persona) {
+      const convMeta = db.prepare('SELECT persona FROM conversations WHERE conversation_id = ?').get(convId);
+      if (convMeta?.persona && convMeta.persona !== persona) {
+        return { mode: 'range', conversation_id: convId, count: 0, truncated: false, messages: [], note: '该会话不属于当前 persona，已跳过。' };
+      }
+    }
     const conds = ['conversation_id = ?'], params = [convId];
     if (args.start_seq != null && Number.isFinite(Number(args.start_seq))) { conds.push('seq >= ?'); params.push(Number(args.start_seq)); }
     if (args.end_seq != null && Number.isFinite(Number(args.end_seq))) { conds.push('seq <= ?'); params.push(Number(args.end_seq)); }
@@ -597,10 +628,15 @@ export function recallRaw(db, cfg, args = {}) {
   const hitLimit = Math.max(1, Math.min(12, Number(args.hits) || (args.limit && Number(args.limit) <= 12 ? Number(args.limit) : 6)));
   const windowSize = Math.max(0, Math.min(10, Number(args.window ?? 3)));
   const roleClause = roleSql.replace(/\brole\b/g, 'b.role');
-  const whereSql = convId ? `b.conversation_id = ? ${roleClause}` : `1=1 ${roleClause}`;
+  const personaClause = persona ? "AND b.conversation_id IN (SELECT conversation_id FROM conversations WHERE persona = ? OR persona = '')" : '';
+  const baseParams = [
+    ...(convId ? [convId] : []),
+    ...(persona ? [persona] : []),
+  ];
+  const whereSql = `${convId ? 'b.conversation_id = ?' : '1=1'} ${roleClause} ${personaClause}`;
   const lexRaw = lexicalSearch(db, {
     ftsTable: 'raw_fts', baseTable: 'raw_messages', idCol: 'message_id', likeCols: ['content'],
-    query, whereSql, baseParams: convId ? [convId] : [], orderCol: 'timestamp', limit: Math.max(24, hitLimit * 4),
+    query, whereSql, baseParams, orderCol: 'timestamp', limit: Math.max(24, hitLimit * 4),
     extraLikeFilter: "AND b.role != 'tool_result'",
   });
 
@@ -609,7 +645,7 @@ export function recallRaw(db, cfg, args = {}) {
       const convExists = db.prepare('SELECT 1 FROM conversations WHERE conversation_id = ?').get(convId);
       const globalLex = lexicalSearch(db, {
         ftsTable: 'raw_fts', baseTable: 'raw_messages', idCol: 'message_id', likeCols: ['content'],
-        query, whereSql: `1=1 ${roleClause}`, baseParams: [], orderCol: 'timestamp', limit: 4,
+        query, whereSql: `1=1 ${roleClause} ${personaClause}`, baseParams: persona ? [persona] : [], orderCol: 'timestamp', limit: 4,
         extraLikeFilter: "AND b.role != 'tool_result'",
       });
       if (!convExists) {

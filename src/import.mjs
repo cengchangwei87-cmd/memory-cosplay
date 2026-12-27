@@ -341,7 +341,28 @@ export function importKelivoDb(db, cfg, opts = {}) {
           }
         }
         if (msgs.length === 0) {
-          if (!dryRun && prev) setWatermark(db, wmKey, conv.updated_at);
+          if (!dryRun && prev) {
+            const replaceFromSeq = (minOrder + 1) * 1000;
+            db.prepare('DELETE FROM raw_messages WHERE conversation_id = ? AND seq >= ?').run(convId, replaceFromSeq);
+            const consolWmKey = `consolidate:${convId}`;
+            const affected = db.prepare("SELECT chapter_id, start_seq FROM chapters WHERE conversation_id = ? AND status = 'active' AND end_seq >= ?").all(convId, replaceFromSeq);
+            if (affected.length > 0) {
+              const markSup = db.prepare("UPDATE chapters SET status = 'superseded', open_threads = '', updated_at = ? WHERE chapter_id = ?");
+              const nowIso = new Date().toISOString();
+              let rewindTo = replaceFromSeq - 1;
+              for (const ch of affected) {
+                markSup.run(nowIso, ch.chapter_id);
+                rewindTo = Math.min(rewindTo, Number(ch.start_seq) - 1);
+              }
+              setWatermark(db, consolWmKey, String(Math.max(-1, rewindTo)), null);
+            } else {
+              const consolWm = getWatermark(db, consolWmKey);
+              if (consolWm && Number(consolWm.cursor_value) >= replaceFromSeq) {
+                setWatermark(db, consolWmKey, String(Math.max(-1, replaceFromSeq - 1)), null);
+              }
+            }
+            setWatermark(db, wmKey, conv.updated_at);
+          }
           continue;
         }
         stats.conversationsImported += 1;

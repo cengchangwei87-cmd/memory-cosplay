@@ -47,6 +47,7 @@ export const TOOL_SPECS = [
       properties: {
         chapter_id: { type: 'string', description: '单个章节 ID，如 C0001' },
         chapter_ids: { type: 'array', items: { type: 'string' }, description: '多个章节 ID' },
+        persona: { type: 'string', description: '可选，按助手/角色名隔离过滤' },
         timeline_window: { type: 'integer', description: '附带同会话前后各几章目录，默认 2' },
       },
     },
@@ -61,6 +62,7 @@ export const TOOL_SPECS = [
         start_seq: { type: 'integer', description: '起始 seq' },
         end_seq: { type: 'integer', description: '结束 seq' },
         query: { type: 'string', description: '原话关键词检索（不传区间时使用）' },
+        persona: { type: 'string', description: '可选，按助手/角色名隔离过滤' },
         include_tools: { type: 'boolean', description: '是否包含工具调用与结果链路，默认 true' },
         hits: { type: 'integer', description: '关键词检索返回命中条数上限（默认 6，最大 12）' },
         window: { type: 'integer', description: '关键词命中前后展开消息数，默认 3' },
