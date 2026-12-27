@@ -348,8 +348,37 @@ export function importKelivoDb(db, cfg, opts = {}) {
         if (dryRun) {
           stats.messagesInserted += msgs.length;
         } else {
-          // Only replace turns at or after minOrder+1 so pre-baseline turns stay excluded cleanly
-          if (prev) db.prepare('DELETE FROM raw_messages WHERE conversation_id = ? AND seq >= ?').run(convId, (minOrder + 1) * 1000);
+          // Detect edited/regenerated historical turns before replacing raw_messages so derived chapters stay consistent
+          if (prev) {
+            const replaceFromSeq = (minOrder + 1) * 1000;
+            const oldRows = db.prepare('SELECT seq, role, content FROM raw_messages WHERE conversation_id = ? AND seq >= ?').all(convId, replaceFromSeq);
+            const oldMap = new Map(oldRows.map((r) => [r.seq, `${r.role}\0${r.content}`]));
+            const newMap = new Map(msgs.map((m) => [m.seq, `${m.role}\0${m.content}`]));
+            let firstChangedSeq = null;
+            for (const seq of new Set([...oldMap.keys(), ...newMap.keys()])) {
+              if (oldMap.get(seq) !== newMap.get(seq)) {
+                if (firstChangedSeq === null || seq < firstChangedSeq) firstChangedSeq = seq;
+              }
+            }
+            db.prepare('DELETE FROM raw_messages WHERE conversation_id = ? AND seq >= ?').run(convId, replaceFromSeq);
+            if (firstChangedSeq !== null) {
+              const consolWmKey = `consolidate:${convId}`;
+              const consolWm = getWatermark(db, consolWmKey);
+              if (consolWm && Number(consolWm.cursor_value) >= firstChangedSeq) {
+                const affected = db.prepare("SELECT chapter_id, start_seq FROM chapters WHERE conversation_id = ? AND status = 'active' AND end_seq >= ?").all(convId, firstChangedSeq);
+                let rewindTo = firstChangedSeq - 1;
+                if (affected.length > 0) {
+                  const markSup = db.prepare("UPDATE chapters SET status = 'superseded', open_threads = '', updated_at = ? WHERE chapter_id = ?");
+                  const nowIso = new Date().toISOString();
+                  for (const ch of affected) {
+                    markSup.run(nowIso, ch.chapter_id);
+                    rewindTo = Math.min(rewindTo, Number(ch.start_seq) - 1);
+                  }
+                }
+                setWatermark(db, consolWmKey, String(Math.max(-1, rewindTo)), null);
+              }
+            }
+          }
           const persona = (conv.assistant_id && assistantNames.get(conv.assistant_id)) || conv.assistant_id || '';
           const category = detectKelivoCategory(msgs, conv.title);
           stats.messagesInserted += ingest({

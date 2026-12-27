@@ -9,7 +9,7 @@ import zlib from 'node:zlib';
 
 import { dotUnit, embedTexts, float32ToBlob, toUnitFloat32 } from '../src/bailian.mjs';
 import { loadConfig, PROJECT_ROOT } from '../src/config.mjs';
-import { consolidateConversation, consolidatePending, embedMissingChapters, memoryUpdateKnown, runDreamPass } from '../src/consolidate.mjs';
+import { canSupersedeChapter, consolidateConversation, consolidatePending, embedMissingChapters, memoryUpdateKnown, runDreamPass } from '../src/consolidate.mjs';
 import { openDatabase } from '../src/db.mjs';
 import { importDshSessions, importKelivoDb, sealKelivoBaseline } from '../src/import.mjs';
 import { memoryKnown, recallDetail, recallRaw, recallSearch } from '../src/recall.mjs';
@@ -217,6 +217,7 @@ async function runMcpTest(dataDir, envConfigPath = '') {
 
   assert.equal(responses[0].error.code, -32700);
   assert.equal(responses.find((r) => r.id === 1).result.serverInfo.name, 'memory-cosplay');
+  assert.equal(responses.find((r) => r.id === 1).result.serverInfo.version, '0.1.0');
   const toolList = responses.find((r) => r.id === 2).result.tools;
   assert.equal(toolList.length, 6);
   assert.ok('include_recent' in toolList.find((t) => t.name === 'memory_known').inputSchema.properties);
@@ -555,6 +556,84 @@ async function main() {
       rollSrv.closeAllConnections?.();
       rollSrv.close();
     }
+
+    // 10G. Audit-2 regressions: per-persona Dreaming watermark isolation, Kelivo historical edit re-consolidation, and canSupersedeChapter guards
+    // (1) Dreaming watermark isolation across personas
+    const dreamIsoDir = path.join(tmp, 'dream-iso');
+    const dreamIsoCfg = loadConfig({ configPath: null, dataDir: dreamIsoDir, sources: { enableDsh: false, enableKelivo: false } });
+    const dreamIsoDb = openDatabase(dreamIsoCfg.dbPath);
+    const dreamReviewedBatches = [];
+    const dreamSrv = http.createServer(async (req, res) => {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const ids = [...(body.messages?.[1]?.content || '').matchAll(/\[(C\d+)\s*\|/g)].map((m) => m[1]);
+      dreamReviewedBatches.push(ids);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ new_candidates: [], reinforce: [], revise: [], mark_outdated: [], supersede_chapters: [] }) } }] }));
+    });
+    await new Promise((r) => dreamSrv.listen(0, '127.0.0.1', r));
+    try {
+      const isoCfg = { ...dreamIsoCfg, bailian: { ...dreamIsoCfg.bailian, baseUrl: `http://127.0.0.1:${dreamSrv.address().port}/v1` } };
+      const insCh = dreamIsoDb.prepare("INSERT INTO chapters(chapter_id, conversation_id, source, category, persona, start_seq, end_seq, start_msg_id, end_msg_id, start_at, end_at, title, brief, keywords, detail, status, created_at, updated_at) VALUES(?, ?, 'kelivo', 'companion', ?, 0, 1, 'm0', 'm1', ?, ?, ?, 'b', 'k', 'd', 'active', ?, ?)");
+      insCh.run('C0001', 'kelivo:pa1', 'PersonaA', '2026-12-10T10:00:00Z', '2026-12-10T10:00:01Z', 'A1', '2026-12-10T10:00:01Z', '2026-12-10T10:00:01Z');
+      insCh.run('C0002', 'kelivo:pb1', 'PersonaB', '2026-12-11T10:00:00Z', '2026-12-11T10:00:01Z', 'B1', '2026-12-11T10:00:01Z', '2026-12-11T10:00:01Z');
+      insCh.run('C0003', 'kelivo:pa2', 'PersonaA', '2026-12-12T10:00:00Z', '2026-12-12T10:00:01Z', 'A2', '2026-12-12T10:00:01Z', '2026-12-12T10:00:01Z');
+      await runDreamPass(dreamIsoDb, isoCfg, { persona: 'PersonaA' });
+      assert.deepEqual(dreamReviewedBatches[0], ['C0001', 'C0003']);
+      assert.equal(dreamIsoDb.prepare("SELECT cursor_value FROM sync_watermarks WHERE target_key = 'dream:last_chapter_rowid'").get(), undefined, 'Persona-scoped Dream must NOT advance global watermark');
+      assert.ok(dreamIsoDb.prepare("SELECT cursor_value FROM sync_watermarks WHERE target_key = 'dream:last_chapter_rowid:PersonaA'").get(), 'Persona-scoped Dream must track its own watermark key');
+      await runDreamPass(dreamIsoDb, isoCfg);
+      assert.ok(dreamReviewedBatches[1].includes('C0002'), 'Global Dream pass must NOT skip PersonaB chapters after PersonaA ran');
+    } finally {
+      dreamIsoDb.close();
+      dreamSrv.closeAllConnections?.();
+      dreamSrv.close();
+    }
+
+    // (2) Editing an already-consolidated Kelivo message invalidates affected chapter and rewinds consolidation watermark
+    const editDir = path.join(tmp, 'kelivo-edit-reconsol');
+    const editKpath = path.join(tmp, 'kelivo-edit.db');
+    fs.copyFileSync(kpath, editKpath);
+    const editCfg = loadConfig({ configPath: null, dataDir: editDir, sources: { enableDsh: false, enableKelivo: true, kelivoDbPath: editKpath } });
+    const editDb = openDatabase(editCfg.dbPath);
+    try {
+      importKelivoDb(editDb, editCfg);
+      const maxSeqBefore = editDb.prepare("SELECT MAX(seq) AS s FROM raw_messages WHERE conversation_id = 'kelivo:kconv-1'").get().s;
+      editDb.prepare("INSERT INTO chapters(chapter_id, conversation_id, source, category, persona, start_seq, end_seq, start_msg_id, end_msg_id, start_at, end_at, title, brief, keywords, detail, status, created_at, updated_at) VALUES('C0100', 'kelivo:kconv-1', 'kelivo', 'companion', '伴聊助手', 0, ?, 'kelivo:km-1', 'kelivo:km-2-v1', '2026-12-10T00:00:00Z', '2026-12-10T00:01:00Z', '旧章标题', '旧概要', '旧词', '旧细节', 'active', '2026-12-10T00:01:00Z', '2026-12-10T00:01:00Z')").run(maxSeqBefore);
+      editDb.prepare("INSERT INTO sync_watermarks(target_key, cursor_value, open_chapter_id, updated_at) VALUES('consolidate:kelivo:kconv-1', ?, NULL, '2026-12-10T00:01:00Z')").run(String(maxSeqBefore));
+      // Edit historical message km-1 (seq=999) without increasing MAX(seq)
+      const ekdb = new DatabaseSync(editKpath);
+      ekdb.prepare("UPDATE message_part_rows SET payload = '用户修改后的旧消息内容' WHERE revision_id = 'km-1' AND kind = 'text'").run();
+      ekdb.prepare("UPDATE conversation_rows SET updated_at = updated_at + 2000000 WHERE id = 'kconv-1'").run();
+      ekdb.close();
+      importKelivoDb(editDb, editCfg);
+      assert.equal(editDb.prepare("SELECT status FROM chapters WHERE chapter_id = 'C0100'").get().status, 'superseded', 'Edited historical message must invalidate affected active chapter');
+      const rewound = Number(editDb.prepare("SELECT cursor_value FROM sync_watermarks WHERE target_key = 'consolidate:kelivo:kconv-1'").get().cursor_value);
+      assert.ok(rewound < maxSeqBefore, 'Consolidation watermark must rewind below edited message seq');
+      const pendAfterEdit = await consolidatePending(editDb, editCfg, { dryRun: true, force: true });
+      assert.equal(pendAfterEdit.processed, 1, 'consolidatePending must re-pick edited Kelivo conversation even when MAX(seq) is unchanged');
+    } finally {
+      editDb.close();
+    }
+
+    // (3) canSupersedeChapter guards: same-conv cross-topic without embedding + equal timestamps/cycles
+    assert.equal(canSupersedeChapter(
+      { chapter_id: 'C1', conversation_id: 'conv-same', category: 'companion', persona: 'p', start_at: '2026-12-10T10:00:00Z', start_seq: 0, title: '伴侣关系约定', brief: '晚安约定', keywords: '约定', embedding: null },
+      { chapter_id: 'C2', conversation_id: 'conv-same', category: 'companion', persona: 'p', start_at: '2026-12-10T11:00:00Z', start_seq: 1000, title: '数据库索引调优', brief: 'WAL与FTS5优化', keywords: 'SQLite', embedding: null },
+    ), false, 'Same-conv unrelated chapters without embeddings must NOT supersede each other');
+    assert.equal(canSupersedeChapter(
+      { chapter_id: 'C1', conversation_id: 'conv-a', category: 'companion', persona: 'p', start_at: '2026-12-10T10:00:00Z', start_seq: 0, title: '海边散步', brief: '海边散步', keywords: '海边', embedding: null },
+      { chapter_id: 'C2', conversation_id: 'conv-b', category: 'companion', persona: 'p', start_at: '2026-12-10T10:00:00Z', start_seq: 0, title: '海边散步续', brief: '海边散步', keywords: '海边', embedding: null },
+    ), false, 'Equal start_at across conversations must NOT supersede');
+    assert.equal(canSupersedeChapter(
+      { chapter_id: 'C1', conversation_id: 'conv-same', category: 'companion', persona: 'p', start_at: '2026-12-10T10:00:00Z', start_seq: 5, title: '海边散步', brief: '海边散步', keywords: '海边', embedding: null },
+      { chapter_id: 'C2', conversation_id: 'conv-same', category: 'companion', persona: 'p', start_at: '2026-12-10T10:00:00Z', start_seq: 5, title: '海边散步续', brief: '海边散步', keywords: '海边', embedding: null },
+    ), false, 'Equal start_at and start_seq must NOT supersede');
+    assert.equal(canSupersedeChapter(
+      { chapter_id: 'C1', conversation_id: 'conv-same', category: 'companion', persona: 'p', start_at: '2026-12-10T10:00:00Z', start_seq: 0, title: '海边散步', brief: '海边散步', keywords: '海边', embedding: null },
+      { chapter_id: 'C2', conversation_id: 'conv-same', category: 'companion', persona: 'p', start_at: '2026-12-10T10:00:00Z', start_seq: 1000, title: '海边散步续', brief: '海边散步', keywords: '海边', superseded_by: 'C1', embedding: null },
+    ), false, 'Cyclic supersede_by must be rejected');
 
     // 11. Performance micro-benchmark: 2,000 Float32 BLOB vector dot-product scoring
     const qVec = toUnitFloat32(Array.from({ length: 1024 }, (_, i) => Math.sin(i)));

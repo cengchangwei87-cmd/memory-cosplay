@@ -35,10 +35,17 @@ function topicTokens(ch) {
   return out;
 }
 
-/** Reject cross-topic or cross-category false supersedes (e.g., companion vs engineering across unrelated chats). */
-function canSupersedeChapter(oldCh, newCh) {
+/** Reject cross-topic, equal-time/cyclic, or cross-category false supersedes (e.g., companion vs engineering). */
+export function canSupersedeChapter(oldCh, newCh) {
   if (!oldCh || !newCh || oldCh.chapter_id === newCh.chapter_id) return false;
-  if (String(oldCh.start_at) > String(newCh.start_at)) return false;
+  const oldAt = String(oldCh.start_at || '');
+  const newAt = String(newCh.start_at || '');
+  if (oldAt > newAt) return false;
+  if (oldAt === newAt) {
+    if (oldCh.conversation_id !== newCh.conversation_id) return false;
+    if (Number(oldCh.start_seq) >= Number(newCh.start_seq)) return false;
+  }
+  if (newCh.superseded_by === oldCh.chapter_id) return false;
   if (oldCh.category !== newCh.category && oldCh.category !== 'general' && newCh.category !== 'general') return false;
   if (oldCh.persona && newCh.persona && oldCh.persona !== newCh.persona) return false;
 
@@ -51,7 +58,8 @@ function canSupersedeChapter(oldCh, newCh) {
     if (sim < (sameConv ? 0.45 : 0.60)) return false;
   }
 
-  if (!sameConv && (sim === null || sim < 0.72)) {
+  // Always verify lexical topic continuity when embeddings are absent or similarity is below high-confidence threshold
+  if (sim === null || sim < (sameConv ? 0.65 : 0.72)) {
     const oldTok = topicTokens(oldCh);
     const newTok = topicTokens(newCh);
     let shared = 0;
@@ -520,12 +528,11 @@ Return strict JSON:
 export async function runDreamPass(db, cfg, opts = {}) {
   if (!isBailianConfigured(cfg)) return { skipped: true, reason: 'Bailian API key not configured' };
 
-  const wmKey = 'dream:last_chapter_rowid';
+  const personaFilter = opts.persona ? String(opts.persona).trim() : null;
+  const wmKey = personaFilter ? `dream:last_chapter_rowid:${personaFilter}` : 'dream:last_chapter_rowid';
   const wm = getWatermark(db, wmKey);
   const lastRowid = opts.fromScratch ? 0 : (wm ? Number(wm.cursor_value) : 0);
   const limit = Math.max(1, Math.min(40, Number(opts.limitChapters) || 20));
-
-  const personaFilter = opts.persona ? String(opts.persona).trim() : null;
   const pCond = personaFilter ? "AND (persona = ? OR persona = '')" : '';
   const pArgs = personaFilter ? [personaFilter] : [];
 
@@ -639,7 +646,7 @@ export async function runDreamPass(db, cfg, opts = {}) {
       if (r.updated) stats.outdated += 1;
     }
 
-    const getChapMeta = db.prepare("SELECT chapter_id, conversation_id, category, persona, start_at, title, brief, keywords, embedding FROM chapters WHERE chapter_id = ? AND status = 'active'");
+    const getChapMeta = db.prepare("SELECT chapter_id, conversation_id, category, persona, start_at, start_seq, superseded_by, title, brief, keywords, embedding FROM chapters WHERE chapter_id = ? AND status = 'active'");
     const linkSup = db.prepare('UPDATE chapters SET superseded_by = ?, updated_at = ? WHERE chapter_id = ?');
     const supNow = new Date().toISOString();
     for (const item of Array.isArray(res.supersede_chapters) ? res.supersede_chapters : []) {

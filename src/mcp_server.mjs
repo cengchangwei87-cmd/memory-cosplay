@@ -176,7 +176,7 @@ async function handleRpc(runtime, msg) {
   const { id, method, params } = msg;
   const isNote = id === undefined || id === null;
   if (method === 'initialize') {
-    return { jsonrpc: '2.0', id, result: { protocolVersion: params?.protocolVersion || '2025-06-18', capabilities: { tools: {}, resources: {} }, serverInfo: { name: 'memory-cosplay', version: '0.2.0' } } };
+    return { jsonrpc: '2.0', id, result: { protocolVersion: params?.protocolVersion || '2025-06-18', capabilities: { tools: {}, resources: {} }, serverInfo: { name: 'memory-cosplay', version: '0.1.0' } } };
   }
   if (method === 'notifications/initialized' || method === 'ping') return isNote ? null : { jsonrpc: '2.0', id, result: {} };
   if (method === 'tools/list') return { jsonrpc: '2.0', id, result: { tools: TOOL_SPECS } };
@@ -225,8 +225,17 @@ export function startStdioServer(cfgOverrides = {}) {
         emit({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }, framed);
         return;
       }
-      emit(await handleRpc(runtime, msg), framed);
-    }).catch(() => {});
+      try {
+        emit(await handleRpc(runtime, msg), framed);
+      } catch (err) {
+        process.stderr.write(`[memory-cosplay] RPC error (${msg?.method || 'unknown'}): ${err?.message || String(err)}\n`);
+        if (msg?.id !== undefined && msg?.id !== null) {
+          emit({ jsonrpc: '2.0', id: msg.id, error: { code: -32603, message: err?.message || String(err) } }, framed);
+        }
+      }
+    }).catch((err) => {
+      process.stderr.write(`[memory-cosplay] dispatch error: ${err?.message || String(err)}\n`);
+    });
   };
 
   process.stdin.on('data', (chunk) => {
