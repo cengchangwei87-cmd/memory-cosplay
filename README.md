@@ -90,6 +90,13 @@ node src/cli.mjs status
 
 </details>
 
+## 多助手 `persona` 隔离语义
+
+当前采用 **“角色隔离 + 空 `persona` 历史数据共享”** 模型：
+- 传入 `persona` 时，L1 `memory_known` / `memory://known?persona=<助手名>`、L2 `recall_search`、L3 `recall_detail`、L4 `recall_raw` 均会排除其他角色的数据，并兼容 `persona = ''` 的历史未分类记录；
+- `memory_update_known` 在非 `global` scope 下校验目标记忆与证据章节的 `persona` 一致性（`mark_outdated` 传入 `persona` 时同样校验；省略 `persona` 时保留全局维护/管理员语义）；
+- `Dreaming` 使用独立水位线键 `dream:last_chapter_rowid:<persona>`，互不跳过。
+
 ## 外部基准测试成绩（历史版本实测记录）
 
 | 基准 | 测试规模 | 核心指标 |
@@ -97,6 +104,8 @@ node src/cli.mjs status
 | LongMemEval-Oracle | 28 题 | 准确率 `82.14%`（`23/28`），会话召回 `RecAny = 100%` / `RecAll = 100%` |
 | LongMemEval-S（全文干扰） | 7 桶 × 40–55 会话 | `RecAny = 100%`，准确率 `71.43%`–`85.71%` |
 | LoCoMo | 36 题 | 总分 `75.00%`（`27/36`），非陷阱 Cat 1–4 达 `75.00%`（`21/28`） |
+
+> 复现说明：`longmemeval_s_cleaned.json` 与 `locomo10.json` 因体积与许可未提交到仓库。请自行获取官方数据集后通过 `LONGMEMEVAL_S_PATH` / `--data` 参数运行 `benchmarks/run_longmemeval_s.mjs` 或 `benchmarks/run_locomo.mjs`（默认无外部数据时，`benchmarks/run_chinese_rp.mjs` 会回退到内置 3 条虚构样例）。上表为早期版本在百炼兼容接口上的历史实测记录，仓库内 GitHub Actions 仅执行零花费本地 mock 回归测试（`node tests/run_tests.mjs`）。
 
 ## License
 

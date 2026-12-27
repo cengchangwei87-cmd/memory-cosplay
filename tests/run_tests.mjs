@@ -225,8 +225,12 @@ async function runMcpTest(dataDir, envConfigPath = '') {
   assert.ok(JSON.parse(responses.find((r) => r.id === 3).result.content[0].text).total_hits >= 1);
   assert.deepEqual(responses.find((r) => r.id === 4).result, {});
   assert.equal(responses.find((r) => r.id === 5).result.resources[0].uri, 'memory://known');
-  assert.ok(responses.find((r) => r.id === 6).result.contents[0].text.includes('长期认识'));
-  assert.ok(responses.find((r) => r.id === 7).result.contents[0].uri === 'memory://known?persona=工作助手');
+  const knownAll = responses.find((r) => r.id === 6).result.contents[0].text;
+  assert.ok(knownAll.includes('长期认识'));
+  const knownWorkRes = responses.find((r) => r.id === 7).result.contents[0];
+  assert.equal(knownWorkRes.uri, 'memory://known?persona=工作助手');
+  assert.ok(knownWorkRes.text.includes('工作助手独有资源锚点'), 'persona-scoped memory://known must include own persona memory');
+  assert.ok(!knownWorkRes.text.includes('伴聊助手独有资源锚点'), 'persona-scoped memory://known must exclude other persona memory');
 }
 
 async function main() {
@@ -752,6 +756,16 @@ async function main() {
       summary: '跨角色污染测试',
       evidence_chapter_ids: ['C9020', 'C9021'],
     }), /Persona mismatch/, 'memoryUpdateKnown must reject cross-persona evidence chapters on non-global memories');
+
+    // Insert persona-specific active L1 memories to verify memory://known?persona=... CONTENT isolation in runMcpTest
+    db.prepare("INSERT INTO long_term_memories(memory_id, category, scope, persona, summary, status, evidence_chapters, evidence_count, created_at, updated_at) VALUES('L9020', 'preference', 'companion', '伴聊助手', '伴聊助手独有资源锚点', 'active', '[\"C9020\"]', 2, '2026-12-22T10:00:00Z', '2026-12-22T10:00:00Z')").run();
+    db.prepare("INSERT INTO long_term_memories(memory_id, category, scope, persona, summary, status, evidence_chapters, evidence_count, created_at, updated_at) VALUES('L9021', 'project_state', 'engineering', '工作助手', '工作助手独有资源锚点', 'active', '[\"C9021\"]', 2, '2026-12-22T10:00:00Z', '2026-12-22T10:00:00Z')").run();
+    // mark_outdated must reject cross-persona calls when caller passes persona
+    assert.throws(() => memoryUpdateKnown(db, {
+      action: 'mark_outdated',
+      memory_id: 'L9020',
+      persona: '工作助手',
+    }), /Persona mismatch/, 'mark_outdated with mismatched caller persona must be rejected');
 
     // 11. Performance micro-benchmark: 2,000 Float32 BLOB vector dot-product scoring
     const qVec = toUnitFloat32(Array.from({ length: 1024 }, (_, i) => Math.sin(i)));

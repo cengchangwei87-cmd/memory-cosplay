@@ -416,8 +416,17 @@ export function memoryUpdateKnown(db, args = {}) {
 
   const now = new Date().toISOString();
   if (action === 'mark_outdated') {
-    const info = db.prepare("UPDATE long_term_memories SET status = 'outdated', updated_at = ? WHERE memory_id = ?").run(now, String(args.memory_id || '').trim());
-    return { memory_id: args.memory_id, updated: info.changes > 0, status: 'outdated' };
+    const targetId = String(args.memory_id || '').trim();
+    const target = db.prepare('SELECT persona, scope FROM long_term_memories WHERE memory_id = ?').get(targetId);
+    if (!target) return { memory_id: targetId, updated: false, status: 'outdated' };
+    const reqPersona = args.persona ? String(args.persona).trim() : '';
+    // When caller specifies persona (normal assistant usage), prevent marking another persona's non-global memory outdated.
+    // Omitting persona preserves global maintenance / Dreaming admin behavior intentionally.
+    if (reqPersona && target.scope !== 'global' && target.persona && target.persona !== reqPersona) {
+      throw new Error(`Persona mismatch: memory ${targetId} (${target.persona}) does not match caller persona (${reqPersona})`);
+    }
+    const info = db.prepare("UPDATE long_term_memories SET status = 'outdated', updated_at = ? WHERE memory_id = ?").run(now, targetId);
+    return { memory_id: targetId, updated: info.changes > 0, status: 'outdated' };
   }
 
   const existing = args.memory_id ? db.prepare('SELECT * FROM long_term_memories WHERE memory_id = ?').get(String(args.memory_id).trim()) : null;
