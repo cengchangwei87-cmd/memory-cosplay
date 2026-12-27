@@ -279,6 +279,13 @@ export function memoryKnown(db, args = {}) {
     ? 0
     : db.prepare("SELECT COUNT(*) AS c FROM long_term_memories WHERE status = 'candidate'").get().c;
   const continuity = includeRecent ? buildWorkContinuity(db, persona) : { activeOpenThreads: [], recentSessions: [] };
+  const latestOpenEnd = continuity.activeOpenThreads[0]?.end_at || '';
+  const hasNewerUnconsolidated = Boolean(
+    latestOpenEnd && continuity.recentSessions.some((s) => s.pending_messages > 0 && s.ended_at > latestOpenEnd),
+  );
+  const staleHint = hasNewerUnconsolidated
+    ? ' 注意：active_open_threads 之后已有更新的未整理会话，接手前请优先参考 recent_sessions 或 recall_raw。'
+    : '';
   return {
     count: memories.length,
     ...(totalInScope > memories.length ? { total_in_scope: totalInScope } : {}),
@@ -286,13 +293,14 @@ export function memoryKnown(db, args = {}) {
     memories,
     ...(continuity.activeOpenThreads.length > 0 ? { active_open_threads: continuity.activeOpenThreads } : {}),
     ...(continuity.recentSessions.length > 0 ? { recent_sessions: continuity.recentSessions } : {}),
-    note: memories.length === 0
+    ...(hasNewerUnconsolidated ? { has_newer_unconsolidated_session: true } : {}),
+    note: (memories.length === 0
       ? (continuity.recentSessions.length > 0 || continuity.activeOpenThreads.length > 0
         ? '暂无已升格的长期认识，但已附上近期未完结线索/最近会话快照；若要接着上轮干活，可直接根据 conversation_id/chapter_id 调 recall_detail 或 recall_raw(include_tools=true) 取回细节。'
         : (candidateCount > 0
           ? `当前没有已升格的 active 认识，但有 ${candidateCount} 条单次经历候选认识（可用 include_candidates=true 查看），也可再用 recall_search 检索章节。`
           : '当前还没有长期认识。请用 recall_search 检索历史章节。'))
-      : 'L1 summaries are high-level takeaways only — NEVER treat L1 as complete or as proof something never happened. Use active_open_threads / recent_sessions to resume recent work, and verify uncovered facts with recall_search / recall_detail / recall_raw.',
+      : 'L1 summaries are high-level takeaways only — NEVER treat L1 as complete or as proof something never happened. Use active_open_threads / recent_sessions to resume recent work, and verify uncovered facts with recall_search / recall_detail / recall_raw.') + staleHint,
   };
 }
 
@@ -304,7 +312,8 @@ export function formatKnownPrompt(db, args = {}) {
     lines.push(...res.memories.map((m) => `- [${m.memory_id} | ${m.category}/${m.scope}] ${m.summary} (依据: ${m.evidence_chapters.join(',')})`));
   }
   if (res.active_open_threads?.length) {
-    lines.push('', '# 未完结工作线索（可直接 recall_detail / recall_raw 续作）');
+    const staleTag = res.has_newer_unconsolidated_session ? '（注意：已有更新的未整理会话）' : '';
+    lines.push('', `# 未完结工作线索${staleTag}（可直接 recall_detail / recall_raw 续作）`);
     lines.push(...res.active_open_threads.map((t) => `- [${t.chapter_id} | ${t.end_at.slice(0, 10)}] ${t.title} -> 待办: ${t.open_threads}`));
   }
   if (res.recent_sessions?.length) {

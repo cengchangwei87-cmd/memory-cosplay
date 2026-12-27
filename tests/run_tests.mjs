@@ -497,6 +497,65 @@ async function main() {
       kdbWal.close();
     }
 
+    // 10F. Regression test: continue_open_chapter > 4000 chars rolls over without losing earliest or latest facts
+    const rollSrv = http.createServer(async (req, res) => {
+      for await (const _ of req) { /* drain */ }
+      const payload = {
+        choices: [{
+          message: {
+            content: JSON.stringify({
+              continue_open_chapter: {
+                end_message_id: 'kelivo:rollover-1:1',
+                detail_append: `续写进展：${'B'.repeat(700)}`,
+                facts_append: ['[用户] LATEST_FACT_OMEGA'],
+                keywords_append: ['续写锚点'],
+                open_threads: '继续核验第三步',
+              },
+              new_chapters: [],
+            }),
+          },
+        }],
+      };
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(payload));
+    });
+    await new Promise((r) => rollSrv.listen(0, '127.0.0.1', r));
+    try {
+      const rollPort = rollSrv.address().port;
+      const rollCfg = {
+        ...cfg,
+        bailian: { ...cfg.bailian, baseUrl: `http://127.0.0.1:${rollPort}/v1` },
+      };
+      db.prepare("INSERT INTO conversations(conversation_id, source, category, persona, title, started_at, ended_at) VALUES('kelivo:rollover-1', 'kelivo', 'engineering', '工作助手', '超长章节续写测试', '2026-12-20T10:00:00Z', '2026-12-20T11:00:00Z')").run();
+      db.prepare("INSERT INTO raw_messages(message_id, conversation_id, turn_index, step_index, seq, role, speaker, content, timestamp) VALUES('kelivo:rollover-1:0', 'kelivo:rollover-1', 0, 0, 0, 'user', 'user', '最早的事实在这里', '2026-12-20T10:00:00Z')").run();
+      db.prepare("INSERT INTO raw_messages(message_id, conversation_id, turn_index, step_index, seq, role, speaker, content, timestamp) VALUES('kelivo:rollover-1:1', 'kelivo:rollover-1', 1, 0, 1, 'user', 'user', '最新的事实在这里 LATEST_FACT_OMEGA', '2026-12-20T11:00:00Z')").run();
+      const origDetail = `Facts:\n- [用户] EARLIEST_FACT_ALPHA\n\n${'A'.repeat(3550)}`;
+      db.prepare("INSERT INTO chapters(chapter_id, conversation_id, source, category, persona, start_seq, end_seq, start_msg_id, end_msg_id, start_at, end_at, title, brief, keywords, detail, open_threads, status, created_at, updated_at) VALUES('C9040', 'kelivo:rollover-1', 'kelivo', 'engineering', '工作助手', 0, 0, 'kelivo:rollover-1:0', 'kelivo:rollover-1:0', '2026-12-20T10:00:00Z', '2026-12-20T10:00:00Z', '超长工程章', '初期进展', '工程', ?, '等待第二步验证', 'active', '2026-12-20T10:00:00Z', '2026-12-20T10:00:00Z')").run(origDetail);
+      db.prepare("INSERT INTO sync_watermarks(target_key, cursor_value, open_chapter_id, updated_at) VALUES('consolidate:kelivo:rollover-1', '0', 'C9040', '2026-12-20T10:00:00Z')").run();
+
+      const rollRes = await consolidateConversation(db, rollCfg, 'kelivo:rollover-1', { force: true, embed: false });
+      assert.equal(rollRes.chapters_created, 1, 'Oversized continue_open_chapter must roll over into a new continuation chapter');
+      const oldCh = db.prepare("SELECT detail, open_threads FROM chapters WHERE chapter_id = 'C9040'").get();
+      assert.ok(oldCh.detail.includes('EARLIEST_FACT_ALPHA'), 'Original chapter must keep earliest fact intact');
+      assert.equal(oldCh.open_threads, '', 'Original sealed chapter open_threads should clear on rollover');
+      const newCh = db.prepare("SELECT chapter_id, title, detail, open_threads FROM chapters WHERE conversation_id = 'kelivo:rollover-1' AND chapter_id != 'C9040'").get();
+      assert.ok(newCh && newCh.title.includes('（续）'), 'Continuation chapter must be created with （续） suffix');
+      assert.ok(newCh.detail.includes('LATEST_FACT_OMEGA'), 'Latest appended fact must NEVER be silently truncated');
+      assert.equal(newCh.open_threads, '继续核验第三步');
+      const wm = db.prepare("SELECT open_chapter_id FROM sync_watermarks WHERE target_key = 'consolidate:kelivo:rollover-1'").get();
+      assert.equal(wm.open_chapter_id, newCh.chapter_id, 'Watermark open_chapter_id must advance to the new continuation chapter');
+
+      // Stale open_threads warning when a newer unconsolidated session exists
+      db.prepare("INSERT INTO conversations(conversation_id, source, category, persona, title, started_at, ended_at) VALUES('kelivo:stale-check', 'kelivo', 'engineering', '工作助手', '更新但未整理的会话', '2026-12-21T10:00:00Z', '2026-12-21T12:00:00Z')").run();
+      db.prepare("INSERT INTO raw_messages(message_id, conversation_id, turn_index, step_index, seq, role, speaker, content, timestamp) VALUES('kelivo:stale-check:0', 'kelivo:stale-check', 0, 0, 0, 'user', 'user', '最新进展未整理', '2026-12-21T12:00:00Z')").run();
+      const staleKnown = memoryKnown(db, { persona: '工作助手' });
+      assert.equal(staleKnown.has_newer_unconsolidated_session, true, 'memoryKnown must warn when a newer unconsolidated session follows active_open_threads');
+      assert.ok(staleKnown.note.includes('未整理'), 'memoryKnown note must mention newer unconsolidated session');
+    } finally {
+      rollSrv.closeAllConnections?.();
+      rollSrv.close();
+    }
+
     // 11. Performance micro-benchmark: 2,000 Float32 BLOB vector dot-product scoring
     const qVec = toUnitFloat32(Array.from({ length: 1024 }, (_, i) => Math.sin(i)));
     const vecs = Array.from({ length: 2000 }, () => toUnitFloat32(Array.from({ length: 1024 }, (_, i) => Math.cos(i))));

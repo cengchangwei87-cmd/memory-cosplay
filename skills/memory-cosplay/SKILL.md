@@ -26,7 +26,8 @@ description: 使用 Memory Cosplay 四层渐进式回忆 MCP 工具（memory_kno
 4. **L4 核对原话（`recall_raw`）**：需核对逐字措辞、工具入参与输出时，用 `raw_anchor` 或直接 `recall_raw(query=...)` 回溯原文；均未命中时明确说不知道，禁止编造。
 
 ## 三、何时保存新记忆（省钱原则与工作交接）
-- **不要每轮都整理**：仅在完成一个阶段性工作节点（改完某模块/跑通测试/换到新问题）、对话自然收尾或用户明确交代长期事实时，调用一次 `memory_consolidate(limit_conversations=1, persona=当前助手名)`。
+- **收尾 / 交接时主动整理**：当用户说“写交接文档 / 准备开新对话 / 收尾了 / 明天继续”等结束信号时，在回复交接摘要的同时主动调一次 `memory_consolidate(limit_conversations=1, persona=当前助手名)`，把这轮做了什么、核验到哪个时间点、卡点与下一步直接落进 `open_threads`，避免下一轮还停在旧章节。
+- **不要每轮都整理**：平时聊完单轮无需调用 `memory_consolidate`；仅在阶段性节点（改完模块/跑通测试）或上述收尾交接时整理一次。
 - 整理工程/干活类会话时，确保关键路径、验证结论和未完事项被记录进 `open_threads`，方便下次秒级接续。
-- 若用户仅说“记住这个偏好/路径/约定”，优先直接调 `memory_update_known`，避免整段 LLM 整理开销。
+- 若用户仅说“记住这个偏好/路径/约定”，优先直接调 `memory_update_known`（注意 `explicit_user_confirmed` 仅在用户本轮明确表达确认时才设 `true`）。
 - 若本地同时启用了其他独立记忆插件，按分工避免对同一段内容重复整理写入。

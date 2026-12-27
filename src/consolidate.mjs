@@ -78,7 +78,7 @@ const PROMPT_ZH = `你是记忆整理器。任务是把对话原话整理为历�
 5. 必须使用提供的真实 message_id 作为边界，绝不能编造或修改 message_id。
 6. 若存在 open_chapter 且本段开头仍在延续同一话题，用 continue_open_chapter 续写；否则填 null。
 7. 凝聚与工作接续规则：约 25 条以内的常规连续问答/追问通常合并为 1 章（仅在话题彻底切换时拆为 2 章），严禁把每两三句对话拆成零碎微章节。如果是工作/工程/编程/写作交付类任务，必须在 facts、detail 和 open_threads 中准确记下工作目录与文件名、改了什么/产出了什么、已验证命令及通过/失败结果；当任务尚未完结或随时需要下一轮接着做时，open_threads 务必写清“目标/文件; 已完成进度; 下一步待办或卡点”（已彻底收尾完成才留空）。
-8. facts 提取每章 1–6 条原子化客观事实（含说话人、项目/文件名、关键决策、数量、日期与状态变化），detail 用客观第三人称按“背景 → 关键过程/个人事实 → 结论/修正”撰写。
+8. facts 按实际信息密度提取本段全部关键原子事实（不强凑、也不要为了卡数量而丢弃用户顺带提到的事实；含说话人、项目/文件名、关键决策、数量、日期与状态变化），detail 用客观第三人称按“背景 → 关键过程/个人事实 → 结论/修正”撰写。
 
 返回严格 JSON：
 {
@@ -112,7 +112,7 @@ Rules:
 4. Budget rule: Prioritize 100% of USER facts, counts, numbers, dates, purchases, and state updates over lengthy assistant advice. Summarize assistant lists/recipes/recommendations concisely in 1 short phrase instead of enumerating brands/items, so NO casual user detail is ever omitted.
 5. Attribute facts clearly to speakers when speaker names appear in the text (e.g., [Jon], [Gina], [Caroline]). Use only real message_id boundaries from the transcript; never fabricate or alter IDs.
 6. Cohesion & handoff rule: Merge continuous Q&A, follow-ups, and related sub-topics within a session window (~<=25 messages) into 1 cohesive chapter (split into 2 only on a major unrelated topic pivot); never fragment a short conversation into tiny micro-chapters. For work/engineering tasks, record exact repo/file paths, edited components, verification outcomes, blockers, and concrete next steps in open_threads ("Goal/files; done so far; next steps/blockers", empty only if completely finished).
-7. If open_chapter is provided and the window starts by continuing that topic, use continue_open_chapter; otherwise set it to null. Extract 1–6 standalone atomic assertions in facts[] so nothing gets lost during summarization.
+7. If open_chapter is provided and the window starts by continuing that topic, use continue_open_chapter; otherwise set it to null. Extract all distinct standalone atomic assertions in facts[] proportional to the information density (never drop casual user facts just to hit a fixed count cap).
 
 Return strict JSON:
 {
@@ -229,16 +229,38 @@ export async function consolidateConversation(db, cfg, convId, opts = {}) {
         const cont = res.continue_open_chapter;
         const eHit = idxMap.get(cont.end_message_id);
         if (eHit) {
+          const appendDetail = String(cont.detail_append || '').trim();
           const appendFacts = Array.isArray(cont.facts_append) ? cont.facts_append.map((f) => String(f || '').trim()).filter(Boolean) : [];
           const factTxt = appendFacts.length ? `\nFacts:\n${appendFacts.map((f) => `- ${f}`).join('\n')}` : '';
-          const detail = `${openCh.detail}\n${String(cont.detail_append || '').trim()}${factTxt}`.trim().slice(0, 4000);
-          const kw = [openCh.keywords, ...(Array.isArray(cont.keywords_append) ? cont.keywords_append : [])].filter(Boolean).join(' ').trim();
+          const merged = `${openCh.detail}\n${appendDetail}${factTxt}`.trim();
+          const appendKw = (Array.isArray(cont.keywords_append) ? cont.keywords_append : []).map((k) => String(k || '').trim()).filter(Boolean);
           const threads = cont.open_threads !== undefined ? String(cont.open_threads) : openCh.open_threads;
-          db.prepare('UPDATE chapters SET end_seq = ?, end_msg_id = ?, end_at = ?, detail = ?, keywords = ?, open_threads = ?, updated_at = ? WHERE chapter_id = ?')
-            .run(eHit.seq, eHit.message_id, eHit.timestamp, detail, kw, threads, now, openCh.chapter_id);
-          updated += 1;
+          if (merged.length <= 4000) {
+            const kw = [openCh.keywords, ...appendKw].filter(Boolean).join(' ').trim();
+            db.prepare('UPDATE chapters SET end_seq = ?, end_msg_id = ?, end_at = ?, detail = ?, keywords = ?, open_threads = ?, updated_at = ? WHERE chapter_id = ?')
+              .run(eHit.seq, eHit.message_id, eHit.timestamp, merged, kw, threads, now, openCh.chapter_id);
+            updated += 1;
+            openChapterId = threads.trim() ? openCh.chapter_id : null;
+          } else {
+            // Roll over to a continuation chapter instead of silently truncating the newest appended facts.
+            db.prepare("UPDATE chapters SET open_threads = '', updated_at = ? WHERE chapter_id = ?")
+              .run(now, openCh.chapter_id);
+            const chapterId = nextPrefixedId(db, 'chapters', 'C', 4);
+            const contTitle = `${openCh.title}（续）`.slice(0, 120);
+            const contBrief = `承接 ${openCh.chapter_id}：${appendDetail || appendFacts[0] || openCh.brief}`.replace(/\s+/g, ' ').slice(0, 160);
+            const contKw = (appendKw.length ? appendKw.join(' ') : openCh.keywords).trim();
+            const contFactBlock = appendFacts.length ? `Facts:\n${appendFacts.map((f) => `- ${f}`).join('\n')}\n\n` : '';
+            const contDetail = `${contFactBlock}${appendDetail || contBrief}`.trim();
+            db.prepare(`
+              INSERT INTO chapters(
+                chapter_id, conversation_id, source, category, persona, start_seq, end_seq, start_msg_id, end_msg_id,
+                start_at, end_at, title, brief, keywords, detail, open_threads, status, model, created_at, updated_at
+              ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)
+            `).run(chapterId, conv.conversation_id, conv.source, openCh.category || conv.category, conv.persona || '', win[0].seq, eHit.seq, win[0].message_id, eHit.message_id, win[0].timestamp, eHit.timestamp, contTitle, contBrief, contKw, contDetail, threads, cfg?.bailian?.consolidationModel || 'qwen-flash', now, now);
+            created += 1;
+            openChapterId = threads.trim() ? chapterId : null;
+          }
           cursorIdx = Math.max(cursorIdx, eHit.idx);
-          if (!threads.trim()) openChapterId = null;
         }
       }
 
@@ -261,7 +283,7 @@ export async function consolidateConversation(db, cfg, convId, opts = {}) {
         const facts = Array.isArray(ch.facts) ? ch.facts.map((f) => String(f || '').trim()).filter(Boolean) : [];
         const baseDetail = String(ch.detail || brief).trim();
         const factBlock = facts.length ? `Facts:\n${facts.map((f) => `- ${f}`).join('\n')}\n\n` : '';
-        const detail = `${factBlock}${baseDetail}`.slice(0, 4000);
+        const detail = `${factBlock}${baseDetail}`.trim();
         const threads = String(ch.open_threads || '');
 
         db.prepare(`
