@@ -206,9 +206,10 @@ async function runMcpTest(dataDir, envConfigPath = '') {
   proc.stdin.write(framedPayload);
   proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'resources/list', params: {} }) + '\n');
   proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 6, method: 'resources/read', params: { uri: 'memory://known' } }) + '\n');
+  proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'resources/read', params: { uri: 'memory://known?persona=工作助手' } }) + '\n');
 
   await new Promise((resolve) => {
-    const t = setInterval(() => { if (responses.length >= 7) { clearInterval(t); resolve(); } }, 30);
+    const t = setInterval(() => { if (responses.length >= 8) { clearInterval(t); resolve(); } }, 30);
     setTimeout(() => { clearInterval(t); resolve(); }, 4000);
   });
   proc.stdin.end();
@@ -225,6 +226,7 @@ async function runMcpTest(dataDir, envConfigPath = '') {
   assert.deepEqual(responses.find((r) => r.id === 4).result, {});
   assert.equal(responses.find((r) => r.id === 5).result.resources[0].uri, 'memory://known');
   assert.ok(responses.find((r) => r.id === 6).result.contents[0].text.includes('长期认识'));
+  assert.ok(responses.find((r) => r.id === 7).result.contents[0].uri === 'memory://known?persona=工作助手');
 }
 
 async function main() {
@@ -741,6 +743,15 @@ async function main() {
     assert.equal(rawIsoSearch.matches[0].conversation_id, 'kelivo:iso-a');
     const rawIsoRange = recallRaw(db, cfg, { conversation_id: 'kelivo:iso-b', persona: '伴聊助手' });
     assert.equal(rawIsoRange.count, 0);
+    // memoryUpdateKnown must reject mixing evidence from another persona on non-global memories
+    assert.throws(() => memoryUpdateKnown(db, {
+      action: 'upsert_candidate',
+      category: 'preference',
+      scope: 'companion',
+      persona: '伴聊助手',
+      summary: '跨角色污染测试',
+      evidence_chapter_ids: ['C9020', 'C9021'],
+    }), /Persona mismatch/, 'memoryUpdateKnown must reject cross-persona evidence chapters on non-global memories');
 
     // 11. Performance micro-benchmark: 2,000 Float32 BLOB vector dot-product scoring
     const qVec = toUnitFloat32(Array.from({ length: 1024 }, (_, i) => Math.sin(i)));

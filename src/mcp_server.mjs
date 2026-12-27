@@ -183,12 +183,16 @@ async function handleRpc(runtime, msg) {
   if (method === 'notifications/initialized' || method === 'ping') return isNote ? null : { jsonrpc: '2.0', id, result: {} };
   if (method === 'tools/list') return { jsonrpc: '2.0', id, result: { tools: TOOL_SPECS } };
   if (method === 'resources/list') {
-    return { jsonrpc: '2.0', id, result: { resources: [{ uri: 'memory://known', name: 'Long-Term Memories (L1)', mimeType: 'text/markdown', description: '已确认的长期认识快照，可用于会话起始静态注入' }] } };
+    return { jsonrpc: '2.0', id, result: { resources: [{ uri: 'memory://known', name: 'Long-Term Memories (L1)', mimeType: 'text/markdown', description: '已确认的长期认识快照；多助手共用时请传 memory://known?persona=<助手名> 或使用 memory_known(persona=...) 隔离。' }] } };
   }
   if (method === 'resources/read') {
-    if (params?.uri === 'memory://known') {
+    const rawUri = String(params?.uri || '');
+    let parsedUri = null;
+    try { parsedUri = new URL(rawUri); } catch { /* fall through */ }
+    if (parsedUri && parsedUri.protocol === 'memory:' && parsedUri.hostname === 'known') {
       runtime.syncKelivoOnRead();
-      return { jsonrpc: '2.0', id, result: { contents: [{ uri: 'memory://known', mimeType: 'text/markdown', text: formatKnownPrompt(runtime.db) || '# 暂无已确认的长期认识' }] } };
+      const persona = (parsedUri.searchParams.get('persona') || process.env.MEMORY_COSPLAY_PERSONA || '').trim() || undefined;
+      return { jsonrpc: '2.0', id, result: { contents: [{ uri: rawUri, mimeType: 'text/markdown', text: formatKnownPrompt(runtime.db, persona ? { persona } : {}) || '# 暂无已确认的长期认识' }] } };
     }
     return { jsonrpc: '2.0', id, error: { code: -32602, message: `Unknown resource: ${params?.uri}` } };
   }

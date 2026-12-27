@@ -422,6 +422,19 @@ export function memoryUpdateKnown(db, args = {}) {
 
   const existing = args.memory_id ? db.prepare('SELECT * FROM long_term_memories WHERE memory_id = ?').get(String(args.memory_id).trim()) : null;
   if (args.memory_id && !existing) throw new Error(`Memory not found: ${args.memory_id}`);
+  const normMeta = existing
+    ? { category: existing.category, scope: existing.scope }
+    : normalizeL1Meta(args.category, args.scope);
+  const targetPersona = existing ? (existing.persona || '') : String(args.persona || '').trim();
+  if (targetPersona && normMeta.scope !== 'global') {
+    const getChPersona = db.prepare('SELECT persona FROM chapters WHERE chapter_id = ?');
+    for (const cid of evIn) {
+      const cp = getChPersona.get(cid)?.persona || '';
+      if (cp && cp !== targetPersona) {
+        throw new Error(`Persona mismatch: chapter ${cid} (${cp}) does not match memory persona (${targetPersona})`);
+      }
+    }
+  }
   const mergedEv = [...new Set([...(existing ? JSON.parse(existing.evidence_chapters || '[]') : []), ...evIn])];
 
   if (action === 'upsert_candidate') {
@@ -433,8 +446,8 @@ export function memoryUpdateKnown(db, args = {}) {
       return { memory_id: existing.memory_id, status: existing.status, evidence_count: mergedEv.length };
     }
     const id = nextPrefixedId(db, 'long_term_memories', 'L', 4);
-    const norm = normalizeL1Meta(args.category, args.scope);
-    const persona = String(args.persona || '').trim();
+    const norm = normMeta;
+    const persona = targetPersona;
     db.prepare("INSERT INTO long_term_memories(memory_id, category, scope, persona, summary, status, evidence_chapters, evidence_count, created_at, updated_at) VALUES(?, ?, ?, ?, ?, 'candidate', ?, ?, ?, ?)")
       .run(id, norm.category, norm.scope, persona, summary, JSON.stringify(mergedEv), mergedEv.length, now, now);
     return { memory_id: id, category: norm.category, scope: norm.scope, persona, status: 'candidate', evidence_count: mergedEv.length };
@@ -673,9 +686,11 @@ export async function runDreamPass(db, cfg, opts = {}) {
     const getChapMeta = db.prepare("SELECT chapter_id, conversation_id, category, persona, start_at, start_seq, superseded_by, title, brief, keywords, embedding FROM chapters WHERE chapter_id = ? AND status = 'active'");
     const getNextSup = db.prepare('SELECT superseded_by FROM chapters WHERE chapter_id = ?');
     const wouldCreateCycle = (oldId, newId) => {
+      const seen = new Set();
       let cur = newId;
-      for (let hop = 0; hop < 32 && cur; hop++) {
+      while (cur && !seen.has(cur)) {
         if (cur === oldId) return true;
+        seen.add(cur);
         cur = getNextSup.get(cur)?.superseded_by || null;
       }
       return false;
